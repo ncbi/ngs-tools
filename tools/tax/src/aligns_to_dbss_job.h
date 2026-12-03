@@ -28,19 +28,55 @@
 
 #include "aligns_to_dbs_job.h"
 #include "dbss.h"
+#include <aws/core/Aws.h>
+
+
 
 struct DBSSJob : public DBSJob
 {
+    const std::string bucket_prefix = "s3://";
+    Aws::SDKOptions options;
+
     DBSSJob(const std::string &dbss, const std::string &dbss_tax_list, int num_threads)
     {
-        auto dbss_reader = DBSS::make_reader(dbss);
-        kmer_len = dbss_reader->header.kmer_len;
-
-        DBSS::DBSAnnotation annotation;
-        auto sum_offset = DBSS::load_dbs_annotation(DBSS::DBSAnnot::annotation_filename(dbss), annotation);
-        dbss_reader->check_consistency(sum_offset);
-
-        auto tax_list = DBSS::load_tax_list(dbss_tax_list);
-        DBSS::load_dbss(hash_array, dbss_reader, tax_list, annotation, num_threads);
+        if (dbss.compare(0,5,bucket_prefix) == 0)
+        {
+            // do aws
+            Aws::InitAPI(options);
+            // everything
+            dbss_reader = make_unique<DBSSAwsFileReader>(dbss);
+            kmer_len = dbss_reader->header.kmer_len;
+            
+            // generic aws file load but need to add to dbss filename: it will
+            // assume it is the same bucket as the db !!!!
+            const std::string annot_file = (dbss + ".annotation");
+            annot_reader = make_unique<DBSSAwsFileReader>(annot_file);
+            auto sum_offset = DBSS::load_dbs_annotation(annot_reader->s3_stream, annotation);
+            annot_reader->check_consistency(sum_offset);
+            
+            tax_list_reader = make_unique<DBSSAwsFileReader>(dbss_tax_list);
+            auto tax_list = DBSS::load_tax_list(tax_list_reader->s3_stream);
+            DBSS::load_dbss(hash_array, dbss_reader, tax_list, annotation, num_threads);
+            
+            // done aws
+            Aws::ShutdownAPI(options);
+        }
+        else
+        {
+            auto dbss_reader = DBSS::make_reader(dbss);
+            kmer_len = dbss_reader->header.kmer_len;
+            
+            std::ifstream annot_file(DBSS::DBSAnnot::annotation_filename(dbss));
+            DBSS::DBSAnnotation annotation;
+            auto sum_offset = DBSS::load_dbs_annotation(annot_file, annotation);
+            //auto sum_offset = DBSS::load_dbs_annotation(DBSS::DBSAnnot::annotation_filename(dbss), annotation);
+            dbss_reader->check_consistency(sum_offset);
+            
+            //auto tax_list = DBSS::load_tax_list(dbss_tax_list);
+            std::ifstream tax_list(dbss);
+            auto tax_list = DBSS::load_tax_list(tax_list);
+            DBSS::load_dbss(hash_array, dbss_reader, tax_list, annotation, num_threads);
+        }
     }
+    
 };

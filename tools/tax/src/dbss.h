@@ -34,6 +34,11 @@
 #include <algorithm>
 #include "taskflow/taskflow.hpp"
 #include <taskflow/algorithm/sort.hpp>
+// add reading from s3 bucket
+#include <aws/core/Aws.h>
+#include <aws/s3/S3Client.h>
+#include <aws/s3/model/GetObjectRequest.h>
+#include <iostream>
 
 
 struct DBSS
@@ -67,10 +72,106 @@ struct DBSS
         virtual void check_consistency(size_t sum_offset) = 0;
         virtual void load_kmers(std::vector<hash_t> &hashes, tax_id_t tax_id, const DBSAnnot &annot) = 0;
     };
+    struct DBSSAwsReader : public DBSSReader
+    {
+        Aws::Client::ClientConfiguration aws_config;
+        Aws::S3::S3Client s3_client(config);
+        Aws::S3::Model::GetObjectRequest request;
+        std::string bucket_name;
+        std::string file_path_key;
+        size_t file_size = 0;
+        const std::string filename;
+
+        DBSSAwsReader(const std::string &filename)
+        {
+            if ((filename.find("dbss.annotation") == std::string::npos)  and
+                (filename.find("dbss") != std::string::npos))
+            {
+                DBSSReader::dbss = filename;
+            }
+
+            if !(aws_config.region = std::getenv("AWS_REGION"))
+            {
+                throw std::runtime_error(std::string("Failed to find AWS_REGION env variable");
+                                         }
+            // name looks like s3://our_bucket/some/path/...
+            size_t bucket_end = dbss.find('/',5);
+            bucket_name = dbss.substr(5, (bucket_end - 5));
+            file_path_key = dbss.substr((bucket_end + 1));
+            request.SetBucket(bucket_name);
+            request.SetKey(file_path_key);
+            auto outcome = s3_client.HeadObject(request);
+            if (!outcome.IsSuccess()) { // file exists in bucket
+                const auto& error = outcome.GetError();
+                std::string err_str = std::string("Error code ") + error.GetResponseCode();
+                err_str = err_str + std::string(", Error type ") + error.GetErrorType();
+                throw std::runtime_error(err_str);
+            }
+            else
+                file_size = outcome.GetContentLength();
+        }
+    };
+
+    struct DBSSAwsFileReader : public DBSSAwsReader
+    {
+        std::iostream s3_stream;
+
+        DBSSAwsFileReader(const std::string& filename) : DBSSAwsReader(filename)
+        {
+            auto outcome = DBSSAwsReader::s3_client.GetObject(request);
+            if (!outcome.IsSuccess()) {
+                const auto& error = outcome.GetError();
+                std::string err_str = std::string("Error code ") + error.GetResponseCode();
+                err_str = err_str + std::string(", Error type ") + error.GetErrorType();
+                throw std::runtime_error(err_str);
+            }
+            else { // here if it is dbss then this can uses range read, else not
+                if (! DBSSAwsReader::dbss.empty())
+                {
+                    Aws::String rangeHeader = "bytes=" + std::to_string(0) + "-";
+                    rangeHeader += std::to_string(sizeof(DBSIO::DBSHeader));
+                    DBSSAwsReader::request.SetRange(rangeHeader);
+                }
+                s3_stream = outcome.GetResult().GetBody();
+                if (! DBSSAwsReader::dbss.empty())
+                {
+                    s3_stream.read(((char*)DBSSAwsReader::header), size_of(DBSIO::DBSHeader));
+                }
+            }
+        }
+
+        virtual void check_consistency(size_t sum_offset) override
+        {
+            if (sum_offset != DBSSAwsReader::file_size)
+                throw std::runtime_error("inconsistent dbss annotation file");
+        }
+        virtual void load_kmers(std::vector<hash_t> &hashes, tax_id_t tax_id, const DBSAnnot &annot) override
+        {
+            hashes.clear();
+            /// call load_vector_data in a loop directly aa it does
+            //IO::load_vector_no_size(s3_stream, hashes, annot.offset, annot.count);
+            size_t block_end = (annot.count * 32);
+            Aws::String rangeHeader = "bytes=" + std::to_string(annot.offset) + "-";
+            rangeHeader += std::to_string(block_end);
+            DBSSAwsReader::request.SetRange(rangeHeader);
+            auto outcome = DBSSAwsReader::s3_client.GetObject(request);
+            if (!outcome.IsSuccess()) {
+                const auto& error = outcome.GetError();
+                std::string err_str = std::string("Error code ") + error.GetResponseCode();
+                err_str = err_str + std::string(", Error type ") + error.GetErrorType();
+                throw std::runtime_error(err_str);
+            }
+            else {
+                s3_stream = outcome.GetResult().GetBody();
+                IO::load_vector_data(s3_stream, hashes, annot.count);
+            }
+        }
+    };
 
     struct DBSSFileReader : public DBSSReader
     {
         std::ifstream f;
+
         DBSSFileReader(const std::string &dbss) : DBSSReader(dbss), f(dbss, std::ios::binary | std::ios::in)
         {
             if (f.fail() || f.eof())
@@ -133,9 +234,10 @@ struct DBSS
         throw std::runtime_error(std::string("cannot open dbss ") + dbss);
     }
 
-    static size_t load_dbs_annotation(const std::string &filename, DBSAnnotation &annotation)
+    //static size_t load_dbs_annotation(const std::string &filename, DBSAnnotation &annotation)
+    static size_t load_dbs_annotation(std::istream &f, DBSAnnotation &annotation)
     {
-        std::ifstream f(filename);
+        //std::ifstream f(filename);
         if (f.fail())
             throw std::runtime_error("cannot open annotation file " + filename);
 
@@ -164,9 +266,10 @@ struct DBSS
         return offset;
     }
 
-    static TaxList load_tax_list(const std::string &filename)
+    //static TaxList load_tax_list(const std::string &filename)
+    static TaxList load_tax_list(std::istream &f)
     {
-        std::ifstream f(filename);
+        //std::ifstream f(filename);
         if (f.fail())
             throw std::runtime_error("cannot open tax list file");
 
