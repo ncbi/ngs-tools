@@ -149,7 +149,7 @@ struct IO
     static void load_vector_data(std::istream &f, std::vector<C> &v, size_t size)
     //static void load_vector_data(std::ifstream &f, std::vector<C> &v, size_t size)
     {
-        v.clear(); // todo: remove clear?
+        v.clear(); // todo: remove clear? - good question
 //		std::cerr << "x1 loading " << size << " elements of " << sizeof(C) * size << " bytes" << std::endl;
 //		std::cerr << "new alloc" << std::endl;
 //		C *v = new C[size];
