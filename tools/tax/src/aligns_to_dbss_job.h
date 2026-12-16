@@ -33,37 +33,34 @@
 struct DBSSJob : public DBSJob
 {
     const std::string bucket_prefix = "s3://";
-//    Aws::SDKOptions options;
     
     DBSSJob(const std::string &dbss, const std::string &dbss_tax_list, int num_threads)
     {
         if (dbss.compare(0,5,bucket_prefix) == 0)
         {
             // do aws
-//            Aws::SDKOptions options;
-//            Aws::InitAPI(options);
+            Aws::SDKOptions options;
+            Aws::InitAPI(options);
             
             {
-                std::unique_ptr<DBSS::DBSSReader> dbss_reader (new DBSS::DBSSAwsFileReader(dbss));
+                const  Aws::S3::S3Client client;
+                std::unique_ptr<DBSS::DBSSReader> dbss_reader (new DBSS::DBSSAwsFileReader(dbss, client));
                 kmer_len = dbss_reader->DBSSReader::header.kmer_len;
-                
-                // it will assume it is the same bucket as the db !!!!
+
+                // it will assume it is the same bucket as the db !!
                 const std::string annot_file = DBSS::DBSAnnot::annotation_filename(dbss);
-                auto annot_reader = make_unique<DBSS::DBSSAwsFileReader>(annot_file);
+                auto annot_reader = make_unique<DBSS::DBSSAwsFileReader>(annot_file, client);
                 DBSS::DBSAnnotation annotation;
                 auto sum_offset = DBSS::load_dbs_annotation(annot_reader, annotation);
                 annot_reader->check_consistency(sum_offset);
-                std::ifstream tax_list_stream(dbss_tax_list);
-                auto tax_list = DBSS::load_tax_list(tax_list_stream);
-                // this exists and works but for testing used it locally
-                //auto tax_list_reader = make_unique<DBSS::DBSSAwsFileReader>(dbss_tax_list);
-                //auto tax_list = DBSS::load_tax_list(tax_list_reader);
+
+                auto tax_list_reader = make_unique<DBSS::DBSSAwsFileReader>(dbss_tax_list, client);
+                auto tax_list = DBSS::load_tax_list(tax_list_reader);
                 DBSS::load_dbss(hash_array, dbss_reader, tax_list, annotation, num_threads);
-                dbss_reader.release();
-                annot_reader.release();
+
             }
             // done aws
-            //Aws::ShutdownAPI(options);
+            Aws::ShutdownAPI(options);
         }
         else
         {
@@ -75,8 +72,7 @@ struct DBSSJob : public DBSJob
             auto sum_offset = DBSS::load_dbs_annotation(annot_file, annotation);
             //auto sum_offset = DBSS::load_dbs_annotation(DBSS::DBSAnnot::annotation_filename(dbss), annotation);
             dbss_reader->check_consistency(sum_offset);
-            
-            //auto tax_list = DBSS::load_tax_list(dbss_tax_list);
+
             std::ifstream tax_list_stream(dbss_tax_list);
             auto tax_list = DBSS::load_tax_list(tax_list_stream);
             DBSS::load_dbss(hash_array, dbss_reader, tax_list, annotation, num_threads);
