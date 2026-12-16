@@ -28,7 +28,6 @@
 #define IO_H_INCLUDED
 
 #include <fstream>
-#include <istream>
 #include <vector>
 #include <stdexcept>
 #include <string>
@@ -146,10 +145,9 @@ struct IO
     }
 
     template <class C>
-    static void load_vector_data(std::istream &f, std::vector<C> &v, size_t size)
-    //static void load_vector_data(std::ifstream &f, std::vector<C> &v, size_t size)
+    static void load_vector_data(std::ifstream &f, std::vector<C> &v, size_t size)
     {
-        v.clear(); // todo: remove clear? - good question
+        v.clear(); // todo: remove clear?
 //		std::cerr << "x1 loading " << size << " elements of " << sizeof(C) * size << " bytes" << std::endl;
 //		std::cerr << "new alloc" << std::endl;
 //		C *v = new C[size];
@@ -252,6 +250,7 @@ struct IO
         for (auto &x : data)
             IO::write(f, x);
 	}
+
 };
 
 #endif
