@@ -38,6 +38,7 @@
 #include <aws/core/Aws.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/GetObjectRequest.h>
+#include <aws/s3/model/Error.h>
 #include <iostream>
 
 struct DBSS
@@ -71,10 +72,10 @@ struct DBSS
         virtual void check_consistency(size_t sum_offset) = 0;
         virtual void load_kmers(std::vector<hash_t> &hashes, tax_id_t tax_id, const DBSAnnot &annot) = 0;
     };
+    
     struct DBSSAwsFileReader : public DBSSReader
     {
-        Aws::Client::ClientConfiguration aws_config;
-        Aws::S3::S3Client s3_client;
+        const Aws::S3::S3Client& s3_client;
         Aws::S3::Model::HeadObjectRequest head_request;
         Aws::S3::Model::GetObjectRequest file_request;
         std::string bucket_name;
@@ -82,15 +83,18 @@ struct DBSS
         const std::string filename;
         inline static size_t dbss_file_size;
         
-        DBSSAwsFileReader(const std::string &filename) : DBSSReader(filename)
+        void _bucket_error (const Aws::S3::S3Error& error)
         {
-            s3_client = Aws::S3::S3Client(aws_config);
-            
-            aws_config.region = std::getenv("AWS_REGION");
-            if (aws_config.region.empty())
-            {
-                throw std::runtime_error(std::string("Failed to find AWS_REGION env variable"));
-            }
+            std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
+            err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
+            err_str = err_str + std::string(", Error message ") + error.GetMessage();
+            throw std::runtime_error(err_str);
+        }
+
+        //: DBSSReader(filename)
+        DBSSAwsFileReader(const std::string &filename, const Aws::S3::S3Client& client)
+        : DBSSReader(filename),  s3_client(client)
+        {
             // name looks like s3://our_bucket/some/path/...
             size_t bucket_end = filename.find('/',5);
             bucket_name = filename.substr(5, (bucket_end - 5));
@@ -102,11 +106,7 @@ struct DBSS
                 head_request.SetKey(file_path_key);
                 auto outcome = s3_client.HeadObject(head_request);
                 if (!outcome.IsSuccess()) { // file exists in bucket
-                    const auto& error = outcome.GetError();
-                    std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
-                    err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
-                    err_str = err_str + std::string(", Error message ") + error.GetMessage();
-                    throw std::runtime_error(err_str);
+                    _bucket_error(outcome.GetError());
                 }
                 else
                     DBSS::DBSSAwsFileReader::dbss_file_size = outcome.GetResult().GetContentLength();
@@ -122,108 +122,57 @@ struct DBSS
             }
             auto outcome = s3_client.GetObject(file_request);
             if (!outcome.IsSuccess()) {
-                const auto& error = outcome.GetError();
-                std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
-                err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
-                err_str = err_str + std::string(", Error message ") + error.GetMessage();
-                throw std::runtime_error(err_str);
+                _bucket_error(outcome.GetError());
             }
             else {
                 // here if it is dbss then write the header
-                //s3_stream.reset(&(outcome.GetResult().GetBody()));
                 if (file_path_key == "tree_filter.dbss")
                     outcome.GetResult().GetBody().read((char*)&(DBSSReader::header), sizeof(DBSIO::DBSHeader));
             }
         }
         
-        // new method for new stream reading.
-        std::iostream& _get_response(size_t _start = 0, size_t _size = 0)
-        {
-            if (!(file_request.GetBucket().empty()) && (!(file_request.GetKey().empty())))
-            {
-                if (_start && _size)
-                {
-                    Aws::String rangeHeader = "bytes=" + std::to_string(_start)
-                    + "-" +  std::to_string(_size);
-                    file_request.SetRange(rangeHeader);
-                }
-                auto outcome = s3_client.GetObject(file_request);
-                if (!outcome.IsSuccess()) {
-                    const auto& error = outcome.GetError();
-                    std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
-                    err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
-                    err_str = err_str + std::string(", Error message ") + error.GetMessage();
-                    throw std::runtime_error(err_str);
-                }
-                return outcome.GetResult().GetBody(); 
-            }
-        }
+
         
         virtual void check_consistency(size_t sum_offset) override
         {
             if (sum_offset != DBSS::DBSSAwsFileReader::dbss_file_size)
                 throw std::runtime_error("inconsistent dbss annotation file");
         }
+        
+        
         virtual void load_kmers(std::vector<hash_t> &hashes, tax_id_t tax_id, const DBSAnnot &annot) override
         {
             hashes.clear();
-            /// call load_vector_data in a loop directly as it does
-            Aws::String rangeHeader = "bytes=" + std::to_string(annot.offset) + "-";
-            size_t batch_end = annot.offset + (annot.count * sizeof(hash_t));
-            rangeHeader += std::to_string(batch_end);
-            file_request.SetRange(rangeHeader);
-            auto outcome = s3_client.GetObject(file_request);
-            if (!outcome.IsSuccess()) {
-                const auto& error = outcome.GetError();
-                std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
-                err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
-                err_str = err_str + std::string(", Error message ") + error.GetMessage();
-                throw std::runtime_error(err_str);
-            }
-            else {
-//                batch_kmer_count = batch_size / sizeof(hash_t);
-                IO::load_vector_data(outcome.GetResult().GetBody(), hashes, annot.count);
+            hashes.resize(annot.count);
+            const size_t _BATCH_MAX_BYTES_ =  14680064; // 14 MB, 1835008 kmers
+            size_t block_size = (annot.count * sizeof(hash_t));
+            size_t batch_offset = annot.offset;
+            size_t batch_end = batch_offset + block_size;
+            size_t batch_size = (block_size > _BATCH_MAX_BYTES_ ? _BATCH_MAX_BYTES_ : block_size);
+            size_t batch_kmer_count = 0;
+            int size_left = block_size;
+            int v_element_insert = 0;
+            while (batch_size && size_left)
+            {
+                Aws::String rangeHeader = "bytes=" + std::to_string(batch_offset) + "-";
+                batch_end = batch_offset + batch_size;
+                rangeHeader += std::to_string(batch_end);
+                file_request.SetRange(rangeHeader);
+                auto outcome = s3_client.GetObject(file_request);
+                if (!outcome.IsSuccess()) {
+                    _bucket_error(outcome.GetError());
+                }
+                else {
+                    batch_kmer_count = batch_size / sizeof(hash_t);
+                    outcome.GetResult().GetBody().read((char*)&hashes[v_element_insert], sizeof(hash_t) * batch_kmer_count);
+                    v_element_insert += batch_kmer_count;
+                }
+                batch_offset += batch_size;
+                size_left = (size_left > _BATCH_MAX_BYTES_ ? size_left - _BATCH_MAX_BYTES_:  0);
+                batch_size = (size_left <= _BATCH_MAX_BYTES_ ? size_left  : _BATCH_MAX_BYTES_);
             }
         }
-        
-        
-//        virtual void load_kmers(std::vector<hash_t> &hashes, tax_id_t tax_id, const DBSAnnot &annot) override
-//        {
-//            hashes.clear();
-//            hashes.resize(annot.count);
-//            /// call load_vector_data in a loop directly aa it does
-//            //IO::load_vector_no_size(s3_stream, hashes, annot.offset, annot.count);
-//            size_t block_size = (annot.count * sizeof(hash_t));
-//            size_t batch_offset = annot.offset;
-//            size_t batch_end = batch_offset + block_size;
-//            size_t batch_size = (block_size > 12000 ? 12000: block_size);
-//            size_t batch_kmer_count = (annot.count > 1500 ? 1500 : annot.count);
-//            int size_left = block_size;
-//            while (batch_size && size_left)
-//            {
-//                Aws::String rangeHeader = "bytes=" + std::to_string(batch_offset) + "-";
-//                batch_end = batch_offset + batch_size;
-//                rangeHeader += std::to_string(batch_end);
-//                file_request.SetRange(rangeHeader);
-//                auto outcome = s3_client.GetObject(file_request);
-//                if (!outcome.IsSuccess()) {
-//                    const auto& error = outcome.GetError();
-//                    std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
-//                    err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
-//                    err_str = err_str + std::string(", Error message ") + error.GetMessage();
-//                    throw std::runtime_error(err_str);
-//                }
-//                else {
-//                    batch_kmer_count = batch_size / sizeof(hash_t);
-//                    IO::load_vector_data(outcome.GetResult().GetBody(), hashes, batch_kmer_count);
-//                }
-//                batch_offset += 12000;
-//                size_left = (size_left - 12000 > 0 ? size_left - 12000:  0);
-//                batch_size = (size_left <= 12000 ? size_left  : 12000);
-//            }
-//        }
     };
-
 
     struct DBSSFileReader : public DBSSReader
     {
@@ -297,11 +246,7 @@ struct DBSS
         
         auto outcome = annot_reader->s3_client.GetObject(annot_reader->file_request);
         if (!outcome.IsSuccess()) {
-            const auto& error = outcome.GetError();
-            std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
-            err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
-            err_str = err_str + std::string(", Error message ") + error.GetMessage();
-            throw std::runtime_error(err_str);
+            annot_reader->_bucket_error(outcome.GetError());
         }
         _load =  DBSS::load_dbs_annotation(outcome.GetResult().GetBody(), annotation);
         return _load;
@@ -339,16 +284,12 @@ struct DBSS
         return offset;
     }
 
-    static TaxList load_tax_list(std::unique_ptr<DBSS::DBSSAwsFileReader> tax_list_reader)
+    static TaxList load_tax_list(std::unique_ptr<DBSS::DBSSAwsFileReader> &tax_list_reader)
     {
         TaxList _taxes;
         auto outcome = tax_list_reader->s3_client.GetObject(tax_list_reader->file_request);
         if (!outcome.IsSuccess()) {
-            const auto& error = outcome.GetError();
-            std::string err_str = std::string("Error code ") + std::to_string(static_cast<int>(error.GetResponseCode()));
-            err_str = err_str + std::string(", Error name ") +  error.GetExceptionName();
-            err_str = err_str + std::string(", Error message ") + error.GetMessage();
-            throw std::runtime_error(err_str);
+            tax_list_reader->_bucket_error(outcome.GetError());
         }
         _taxes =  DBSS::load_tax_list(outcome.GetResult().GetBody());
         return _taxes;
