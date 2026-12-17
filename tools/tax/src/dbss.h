@@ -145,14 +145,14 @@ struct DBSS
             hashes.clear();
             hashes.resize(annot.count);
             const size_t _BATCH_MAX_BYTES_ =  14680064; // 14 MB, 1835008 kmers
-            size_t block_size = (annot.count * sizeof(hash_t));
+            const size_t block_size = (annot.count * sizeof(hash_t));
             size_t batch_offset = annot.offset;
             size_t batch_end = batch_offset + block_size;
             size_t batch_size = (block_size > _BATCH_MAX_BYTES_ ? _BATCH_MAX_BYTES_ : block_size);
             size_t batch_kmer_count = 0;
-            int size_left = block_size;
             int v_element_insert = 0;
-            while (batch_size && size_left)
+            int retrieved = 0;
+            while (retrieved != block_size)
             {
                 Aws::String rangeHeader = "bytes=" + std::to_string(batch_offset) + "-";
                 batch_end = batch_offset + batch_size;
@@ -168,8 +168,8 @@ struct DBSS
                     v_element_insert += batch_kmer_count;
                 }
                 batch_offset += batch_size;
-                size_left = (size_left > _BATCH_MAX_BYTES_ ? size_left - _BATCH_MAX_BYTES_:  0);
-                batch_size = (size_left <= _BATCH_MAX_BYTES_ ? size_left  : _BATCH_MAX_BYTES_);
+                retrieved += batch_size;
+                batch_size = (block_size - retrieved > _BATCH_MAX_BYTES_ ? _BATCH_MAX_BYTES_ : block_size - retrieved );
             }
         }
     };
